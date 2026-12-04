@@ -3,6 +3,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ToolCallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createSettlementMessage } from '../src/continuation-messages.ts'
+import { createAutoContinueMessage } from '../src/continuation-messages.ts'
 
 const childId = brandString<SessionId>('settled-child')
 const childName = 'reviewer/checker'
@@ -107,4 +108,18 @@ it('omits the closing text after the child messaged its parent, keeping structur
     { type: 'text', text: 'Structured result: {"answer":42}' },
     { type: 'text', text: 'safe diagnostic' },
   ])
+})
+
+describe('automatic continuation attribution', () => {
+  it('carries its own runtime kind and ordinal instead of impersonating the human', () => {
+    const message = createAutoContinueMessage(2)
+    expect(message.role).toBe('user')
+    expect(message.source).toMatchObject({
+      kind: 'subagent-auto-continue', form: 'notice', ordinal: 2,
+    })
+    expect(message.source).not.toHaveProperty('senderSessionId')
+    expect(message.content).toHaveLength(1)
+    expect(message.content[0]).toMatchObject({ type: 'text' })
+    expect((message.content[0] as { text: string }).text).toContain('output-token limit')
+  })
 })

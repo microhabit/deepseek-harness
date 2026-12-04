@@ -26,7 +26,7 @@ import {
 } from './child-agent.ts'
 import type { ChildComposition, DelegatedPolicyOverrides } from './child-agent.ts'
 import {
-  createAgentMessage, createSettlementMessage, withResultDeliveryGuidance,
+  createAgentMessage, createAutoContinueMessage, createSettlementMessage, withResultDeliveryGuidance,
 } from './continuation-messages.ts'
 import { installSubagentArchiveAdmission } from './archive-admission.ts'
 import { foldSubagentDescriptor, snapshotSubagentDescriptor } from './descriptor.ts'
@@ -165,11 +165,14 @@ export class SubagentManager {
    * @param ctx - context providing Agents, Sessions, and teardown ownership.
    * @param host - descriptor reads and lifecycle publication owned by the service.
    * @param maxActiveSubagents - the current configured child capacity.
+    * @param autoContinueMaxTokens - the current per-epoch budget of automatic
+    *   continuations queued after an output-token cut-off; 0 disables.
    */
   constructor(
     private readonly ctx: Context,
     private readonly host: SubagentHost,
     private readonly maxActiveSubagents: () => number,
+    private readonly autoContinueMaxTokens: () => number,
   ) {
     // Drain managed instances before Cordis releases their owning scope.
     const scope = ctx.plugin(function activationOwner() {})
@@ -1073,6 +1076,7 @@ export class SubagentManager {
         structured,
         failureAt: undefined,
         poke: Promise.withResolvers<void>(),
+        continues: 0,
         omitClosingText: false,
       }
     }
@@ -1188,12 +1192,14 @@ export class SubagentManager {
 
         const finalSeq = activation.handle.agent.session.seq
         await this.flushFinalState(activation)
+        const continuesBefore = activation.continues
         const attempt = await this.locks.run<SettlementAttempt>(activation.childId, () => {
           const state = this.settlementState(activation, idleObservation)
           if (state !== 'ready') return Promise.resolve(state)
           if (activation.handle.agent.session.seq !== finalSeq) {
             return Promise.resolve('retry')
           }
+          if (this.tryAutoContinue(activation)) return Promise.resolve('retry')
           let done!: Promise<void>
           try {
             void activation.handle.agent.runMaintenance(() => {
@@ -1209,6 +1215,12 @@ export class SubagentManager {
 
         if (typeof attempt === 'string') {
           if (attempt === 'closed') return
+          if (activation.continues > continuesBefore) {
+            this.logSafely('info',
+              `subagent "${activation.childId}" reply was cut off at its output-token limit; `
+              + `queued automatic continuation ${activation.continues}/${this.autoContinueMaxTokens()}`,
+            )
+          }
           continue
         }
         try {
@@ -1236,6 +1248,52 @@ export class SubagentManager {
     const inbox = activation.handle.agent.inbox
     if (activation.failureAt === undefined && (inbox.nextTurn.length > 0 || inbox.nextStep.length > 0)) return 'wait'
     return 'ready'
+  }
+
+  /**
+   * Queue one automatic continuation instead of settling when the epoch ended
+   * at the child's per-request output-token limit, while the configured
+   * per-epoch budget lasts. Runs inside the final settlement decision under
+   * the child lock, so the budget counter and the follow-up are atomic
+   * against disposal. The continuation enters as a new turn: max-tokens is
+   * sticky only within its turn, so the epoch's stop reason is recomputed
+   * from the continuation. Any pre-check or delivery failure falls back to
+   * ordinary settlement — a continuation must never add a failure mode that
+   * settling today does not already have.
+   * @param activation - the ready-to-settle local residency.
+   * @returns true when the epoch was continued and settlement must re-evaluate.
+   */
+  private tryAutoContinue(activation: LocalActivation): boolean {
+    const budget = this.autoContinueMaxTokens()
+    if (budget <= 0 || activation.continues >= budget) return false
+    try {
+      this.assertAdmitting(activation.root)
+      if (captureLocalResult(activation).stopReason !== 'max-tokens') return false
+    } catch (error: unknown) {
+      this.logSafely('warn',
+        `subagent "${activation.childId}" automatic continuation result pre-check failed; settling instead: ${failureMessage(error)}`,
+      )
+      return false
+    }
+    try {
+      this.deliver(activation, createAutoContinueMessage(activation.continues + 1), 'queue')
+    } catch (error: unknown) {
+      this.logSafely('warn',
+        `subagent "${activation.childId}" automatic continuation could not be queued; settling instead: ${failureMessage(error)}`,
+      )
+      return false
+    }
+    activation.continues += 1
+    return true
+  }
+
+  /** Logger/exporter failures must never tear down a settlement transaction. */
+  private logSafely(level: 'info' | 'warn', message: string): void {
+    try {
+      this.ctx.logger[level](message)
+    } catch {
+      // Continue settlement quietly when a logging exporter misbehaves.
+    }
   }
 
   /** Stop and release one instance without affecting its creation descendants. */

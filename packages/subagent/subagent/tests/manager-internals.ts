@@ -55,6 +55,7 @@ export function bindSubagentActivation(
     structured: undefined,
     failureAt: undefined,
     poke: Promise.withResolvers(),
+    continues: 0,
     omitClosingText: false,
     delivery: 'caller',
     result,

@@ -151,6 +151,8 @@ interface ResolvedSubagentStartRequest extends SubagentStartRequest {
 
 本地子代理拥有持久 Session，最多有一个在线 activation。Manager 预留身份和容量，通过后端准备子代理，并管理输入准入、冷恢复以及先子后父的释放顺序。activation 结果在资源释放和完成通知之后结算。释放操作单独报告清理失败，不会覆盖已捕获的结果。结构化结果提交会关闭该 activation 的输入；之后的冷恢复不会继承输出 schema。
 
+当 Host 的 `autoContinueMaxTokens` 为正数（默认 `0`，至多 `32`）时，算出的停止原因为 `max-tokens` 的 epoch 会延迟结算：观察器在额度内向子级投递一条运行时编写的续跑消息开启新一轮，epoch 随后按续跑后的轮次结算。任何预检或投递失败都与未配置该设置时一样结算。参见包的[委派设置](../../packages/subagent/subagent/README.zh.md#automatic-continuation)。
+
 ```ts type-equiv
 /**
  * What the continuation manager asks a provider for while materializing one
@@ -241,6 +243,26 @@ interface SubagentSettledMessageSource {
   readonly stopReason?: SubagentResult['stopReason']
   /** Session id of the child that settled. */
   readonly senderSessionId: SessionId
+}
+```
+
+```ts type-equiv
+/**
+ * Durable attribution for an automatic continuation the runtime queues into a
+ * local child that was cut off at its per-request output-token limit. A
+ * distinct kind from `user`, so logs and projections keep the requeue
+ * attributable to the runtime; the message itself still enters the model
+ * context as unprefixed user-role text, and its wording self-identifies as
+ * runtime-authored.
+ */
+interface SubagentAutoContinueMessageSource {
+  readonly kind: 'subagent-auto-continue'
+  /** A runtime action shown without expanding the row (`notice` context form). */
+  readonly form: 'notice'
+  /** One-line account of what the runtime did. */
+  readonly summary: string
+  /** 1-based ordinal of this continuation within the residency epoch. */
+  readonly ordinal: number
 }
 ```
 

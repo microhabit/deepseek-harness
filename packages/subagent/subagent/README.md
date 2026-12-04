@@ -58,6 +58,12 @@ Consumers read the current limit through `ctx.subagents.maxActiveSubagents`; adm
 
 At capacity, creation or cold resume rejects with `ACTIVATION_LIMIT_REACHED` (browser prompts receive `subagent/delivery-unavailable`): wait for a child to finish or continue using the existing agents. Admission does not queue, because a parent waiting for descendants must not wait for its own occupied slot. Slots are process-local and do not constrain cumulative Session history or token usage.
 
+### Automatic continuation
+
+Set `autoContinueMaxTokens` on the host plugin to let a local child keep working after its reply was cut off at the per-request output-token limit. It defaults to `0`, which preserves the plain settlement behavior, and accepts whole numbers up to `32`. When the value is positive and the epoch's computed stop reason is `max-tokens`, the settlement watcher queues one runtime-authored **continue** as a new turn instead of settling, up to the configured budget per residency epoch; the epoch then settles from the continued turns, so a recovered epoch reports its final outcome (`completed`) rather than the cut-off. The budget is process-local like every Activation: a cold resume starts a fresh budget. A continuation that was durably queued but had not run when the host crashed is retained: the cold-resumed epoch replays it before newer input (FIFO), and it does not consume the fresh epoch's budget. If the continuation cannot be queued — the activation is already closing, its subagent tree is draining, structured-result input has closed, or result capture failed — the epoch settles exactly as it would without the setting. External executions are unchanged.
+
+The continuation message carries the `subagent-auto-continue` source rather than `user`, so logs and projections attribute it to the runtime (projections and reference collectors fall through unknown kinds and never render it as a human turn). The message still enters the child's model context as unprefixed user-role text; its wording self-identifies as runtime-authored.
+
 ### Local and external children
 
 `startActivation({ provider, label, name?, prompt, parent, signal, delivery })` returns `{ childId, name, messageId?, result, dispose }`. Supplying `childId` selects a local backend and guarantees `messageId`. Local children accept later messages and can cold-resume; external children expose one execution and reject continuation. `agentOptions` overrides supported child model settings. `delivery: 'parent'` supplies the model-facing completion notice; `delivery: 'caller'` lets workflows await the result without a parent notice or initial return guidance. Local parent delivery requires persistence; caller delivery can use an ephemeral local session. Cold resume requires persistence and Session query.
@@ -142,6 +148,8 @@ The manager reserves child identity and capacity, materializes a local Agent or 
 
 Settlement attribution records the exact execution stop reason without altering model-facing notice content. Historical notices can omit this field; readers must not infer it from the English summary.
 
+With `autoContinueMaxTokens` above zero, a `max-tokens` epoch defers settlement while its continuation budget lasts: the epoch's recorded stop reason comes from the continuation turns, and the notice arrives only after the budget is spent or the outcome changed. Notice content and its attribution are unchanged.
+
 A local Agent failure without a subsequently committed `turn/end` settles as `error` independently of its descendants. Unclaimed input cannot keep that failed activation resident. A later committed turn ending supersedes the live failure and supplies the recovered outcome.
 
 Successful local creation appends a `subagent/catalog` fact to the parent Session regardless of result delivery. External creation appends a catalog fact only with `delivery: 'parent'`; caller-owned external executions retain their caller's membership records. External entries use `mode: 'external'` to identify children without a local Session. Catalog entries record membership once at creation and carry no execution status. Complete results go to the caller or the parent completion notice. Projections exclude inherited facts. Direct lists read one parent projection, so completed local workflow children remain discoverable and can be opened or continued. Catalog payload v0 records local modes; v1 also accepts unknown mode; v2 records external executions; v3 adds the child's name to continuable and external entries. Local and parent-delivered external creation write v3, and readers support all four versions. The `subagentCatalog` projection state version remains 6: unnamed checkpoints are reused, and suffix replay appends named facts without replaying the checkpoint prefix or backfilling historical names. Historical migration appends a v1 `subagent/catalog` from a readable child header when its descriptor is unavailable. Its `mode: 'unknown'` projection keeps the child visible without claiming continuation support; an existing complete entry remains authoritative.
@@ -213,6 +221,20 @@ One notice per settled activation using parent delivery; a default name such as 
 #### KV Cache effect
 
 Append-only in the parent: the notice follows its reusable request prefix. Reaching an idle parent starts one independent model request; reaching a busy one does not.
+
+### Automatic continuation notice
+
+#### What the model sees
+
+With `autoContinueMaxTokens` above zero, a local child whose reply was cut off at the per-request output-token limit receives a user-role continuation from the runtime: it explains that the previous reply hit the limit and asks the child to finish the remaining work and deliver its final answer. The message carries the `subagent-auto-continue` source with its 1-based ordinal and does not use the agent-message prefix; its wording self-identifies as runtime-authored, and log consumers fall through unknown kinds. One continuation message appears per consumed budget unit; settlement notices are unchanged.
+
+#### Token effect
+
+One fixed short message (two sentences) per automatic continuation, visible only inside the child Session.
+
+#### KV Cache effect
+
+Append-only in the child: the continuation starts a new turn after the truncated one without altering retained history.
 
 ### Continuable child return guidance
 

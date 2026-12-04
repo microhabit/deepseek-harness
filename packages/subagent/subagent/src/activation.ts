@@ -95,6 +95,12 @@ export type ActivationResource =
     /** Renewed when local settlement must recheck input. */
     poke: PromiseWithResolvers<void>
     /**
+     * Automatic continuations this epoch already issued after max-tokens turn
+     * endings. Process-local like every Activation: a cold resume starts a
+     * fresh budget under the same configured limit.
+     */
+    continues: number
+    /**
      * Whether this child's settlement notice omits its closing text: true while
      * the child's last logged tool call was a message to its direct parent and
      * no input was claimed since.

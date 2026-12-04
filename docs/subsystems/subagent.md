@@ -151,6 +151,8 @@ Local child models use the Agent's `modelSelection` projection. Creation records
 
 A local child has a durable Session and at most one live activation. The manager reserves identity and capacity, prepares the child through its backend, and owns input admission, cold resume, and child-first disposal. The activation result settles after resource release and completion notification. Disposal reports cleanup failure separately without replacing a captured result. Structured capture closes input for that activation; a later cold resume does not inherit the output schema.
 
+With a positive host `autoContinueMaxTokens` (default `0`, at most `32`), an epoch whose computed stop reason is `max-tokens` defers settlement: the watcher queues one runtime-authored continuation as a new turn, up to the configured budget per residency epoch, and the epoch settles from the continued turns. Any pre-check or delivery failure settles exactly as without the setting. See the package [delegation settings](../../packages/subagent/subagent/README.md#automatic-continuation).
+
 ```ts type-equiv
 /**
  * What the continuation manager asks a provider for while materializing one
@@ -241,6 +243,26 @@ interface SubagentSettledMessageSource {
   readonly stopReason?: SubagentResult['stopReason']
   /** Session id of the child that settled. */
   readonly senderSessionId: SessionId
+}
+```
+
+```ts type-equiv
+/**
+ * Durable attribution for an automatic continuation the runtime queues into a
+ * local child that was cut off at its per-request output-token limit. A
+ * distinct kind from `user`, so logs and projections keep the requeue
+ * attributable to the runtime; the message itself still enters the model
+ * context as unprefixed user-role text, and its wording self-identifies as
+ * runtime-authored.
+ */
+interface SubagentAutoContinueMessageSource {
+  readonly kind: 'subagent-auto-continue'
+  /** A runtime action shown without expanding the row (`notice` context form). */
+  readonly form: 'notice'
+  /** One-line account of what the runtime did. */
+  readonly summary: string
+  /** 1-based ordinal of this continuation within the residency epoch. */
+  readonly ordinal: number
 }
 ```
 

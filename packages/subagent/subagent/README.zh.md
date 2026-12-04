@@ -58,6 +58,13 @@ kind: "package-reference"
 
 容量耗尽时，新建或冷恢复以 `ACTIVATION_LIMIT_REACHED` 拒绝（浏览器消息返回 `subagent/delivery-unavailable`）：等待子代理完成，或继续使用现有代理。接纳不会排队，避免等待后代的父代理又等待自己占用的名额。名额仅存在于当前进程，不限制累计 Session 历史或 token 用量。
 
+<a id="automatic-continuation"></a>
+### 自动续跑
+
+在 Host 插件上设置 `autoContinueMaxTokens`，让本地子代理在回复被单次请求输出 token 上限截断后继续干活。默认值为 `0`（保持原有结算行为），接受不超过 `32` 的非负整数。当值大于 0 且本 epoch 算出的停止原因为 `max-tokens` 时，结算观察器不再结算，而是在额度内向子级投递一条运行时编写的**继续**消息、开启新一轮；epoch 随后按续跑后的轮次结算，因此恢复的 epoch 报告其最终结果（`completed`）而非截断。额度与每个 Activation 一样仅存在于当前进程：冷恢复会开启新的额度。已持久投递、宿主崩溃时尚未执行的续跑消息会被保留：冷恢复的新 epoch 会按 FIFO 先于较新的输入执行它，且不占用新 epoch 的额度。如果无法投递续跑——activation 已在关闭、所在 subagent 树正在排空、结构化结果的输入已关闭或结果采集失败——epoch 与未配置该设置时完全一样地结算。外部执行不受影响。
+
+续跑消息的 source 是 `subagent-auto-continue` 而不是 `user`，因此日志与投影把它归属给运行时（投影与引用收集方对未知 kind 透传，不会渲染成人类回合）。它在子级的模型上下文里仍是不带前缀的 user-role 文本，措辞自述来自运行时。
+
 ### 本地与外部子级
 
 `startActivation({ provider, label, name?, prompt, parent, signal, delivery })` 返回 `{ childId, name, messageId?, result, dispose }`。提供 `childId` 会选择本地后端，并保证返回 `messageId`。本地子级接受后续消息并支持冷恢复；外部子级只暴露一次执行，拒绝继续输入。`agentOptions` 覆盖后端支持的子级模型设置。`delivery: 'parent'` 提供面向模型的完成通知；`delivery: 'caller'` 让工作流等待结果，不发送父级通知，也不附加初始返回指导。本地父级投递需要持久化，调用方投递可以使用临时本地会话；冷恢复需要持久化与 Session 查询服务。
@@ -142,6 +149,8 @@ kind: "package-reference"
 
 结算归属信息记录确切的执行停止原因，不改变面向模型的通知内容。历史通知可以缺少该字段；读取方不得从英文摘要推断它。
 
+`autoContinueMaxTokens` 大于 0 时，`max-tokens` 的 epoch 在额度用尽前延迟结算：epoch 记录的停止原因来自续跑轮次，通知只在额度耗尽或结果改变后到达。通知内容与其归属信息不变。
+
 本地 Agent 发生失败且后续没有成功提交 `turn/end` 时，会独立于后代以 `error` 结算。未认领的输入不会使该失败 activation 一直驻留。后续成功提交的轮次结束记录会取代实时失败，提供恢复后的结果。
 
 本地创建成功后，无论结果交付给谁，都会向父 Session 追加 `subagent/catalog` 事实。外部创建仅在使用 `delivery: 'parent'` 时追加目录事实；调用方拥有的外部执行保留调用方自己的成员记录。外部条目以 `mode: 'external'` 标记没有本地 Session 的子级。目录仅在创建时记录一次成员关系，不携带执行状态。完整结果交给调用方或父级完成通知。投影排除继承事实。直接列表读取一个父级投影，因此已完成的本地工作流子级仍可被发现、打开或继续。Catalog 载荷 v0 记录本地模式，v1 还接受未知模式，v2 记录外部执行，v3 为可继续和外部条目增加子级名称。本地创建和父级投递的外部创建写入 v3，读取器支持全部四个版本。`subagentCatalog` 投影状态版本保持为 6：复用无名检查点，后缀回放追加具名事实，不重新回放检查点前缀，也不回填历史名称。历史迁移在 descriptor 不可用时根据可读子 header 追加 v1 `subagent/catalog`。其 `mode: 'unknown'` 投影让子会话保持可见，但不表示支持继续执行；已有完整条目仍具有权威性。
@@ -213,6 +222,20 @@ kind: "package-reference"
 #### KV Cache 影响
 
 在父级中仅追加：通知位于其可复用请求前缀之后。到达空闲父级会启动一次独立的模型请求，到达繁忙父级则不会。
+
+### 自动续跑通知
+
+#### 模型看到什么
+
+`autoContinueMaxTokens` 大于 0 时，回复被单次请求输出 token 上限截断的本地子级会收到运行时发来的 user-role 续跑消息：它说明上一条回复撞到了额度，请子级完成剩余工作并交付最终答案。消息的 source 是 `subagent-auto-continue`（带从 1 开始的序号），不带 agent 消息前缀；措辞自述来自运行时，日志消费方对未知 kind 透传。每消耗一格额度出现一条续跑消息；结算通知不变。
+
+#### Token 影响
+
+每次自动续跑固定一条短消息（两句话），仅在子级 Session 内可见。
+
+#### KV Cache 影响
+
+在子级中仅追加：续跑在被截断的轮次之后开启新一轮，不改变保留的历史。
 
 ### 可继续执行子级的返回指导
 

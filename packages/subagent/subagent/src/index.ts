@@ -126,7 +126,7 @@ export {
   SubagentDepthError,
 } from './child-agent.ts'
 export type { ChildComposition, DelegatedPolicyOverrides } from './child-agent.ts'
-export type { AgentMessageSource, SubagentSettledMessageSource } from './continuation-messages.ts'
+export type { AgentMessageSource, SubagentAutoContinueMessageSource, SubagentSettledMessageSource } from './continuation-messages.ts'
 export type * from './control-types.ts'
 export type { SubagentDescendantListEntry } from './list-children.ts'
 export type { SubagentRunEndInfo, SubagentRunInfo } from './types.ts'
@@ -192,6 +192,12 @@ export interface Config {
   maxActiveSubagents: Volatile<number>
   /** Default delegation depth for tools without an explicit limit; defaults to 1. */
   maxDepth: Volatile<number>
+  /**
+   * Automatic continuations queued into one local child per residency epoch
+   * after its reply was cut off at the per-request output-token limit; 0
+   * disables. Accepts whole numbers 0–32; defaults to 0.
+   */
+  autoContinueMaxTokens: Volatile<number>
 }
 
 /** Named provider registry with managed activations, durable discovery, and local child messaging. */
@@ -199,6 +205,7 @@ export class SubagentRuntime extends TypertRemoteService {
   static Config = z.object({
     maxDepth: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(1).volatile(),
     maxActiveSubagents: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(8).volatile(),
+    autoContinueMaxTokens: z.number().step(1).min(0).max(32).default(0).volatile(),
   })
   static inject = ['workingDirectory', 'sessionProjections']
   private providers = new Map<string, SubagentProvider>()
@@ -226,7 +233,7 @@ export class SubagentRuntime extends TypertRemoteService {
         identityOf: session => identityProjection.stateOf(session).identity,
         catalogOf: session => subagentCatalogProjectionDefinition.wire.view(catalogProjection.stateOf(session)),
         emitLifecycle: this.emitLifecycle,
-      }, () => this.maxActiveSubagents)
+      }, () => this.maxActiveSubagents, () => this.autoContinueMaxTokens)
       this.manager = manager
       childCtx.effect(() => () => {
         /* v8 ignore else -- one injected binding owns the slot until its fiber disposes. */
@@ -238,6 +245,14 @@ export class SubagentRuntime extends TypertRemoteService {
   /** Current concurrency limit shared by all descendants in each subagent tree. */
   get maxActiveSubagents(): number {
     return this.config.maxActiveSubagents.get()
+  }
+
+  /**
+   * Current per-epoch budget of automatic continuations queued after an
+   * output-token cut-off; 0 disables the behavior entirely.
+   */
+  get autoContinueMaxTokens(): number {
+    return this.config.autoContinueMaxTokens.get()
   }
 
   /**

@@ -26,6 +26,7 @@ import { MockAdapter, maxTokensResponse, textResponse, toolCallResponse } from '
 import SubagentRuntime, {
   SubagentError,
   SUBAGENT_DESCRIPTOR_VERSION,
+  STRUCTURED_OUTPUT_TOOL,
 } from '../src/index.ts'
 import type { SubagentRunEndInfo, SubagentRunInfo } from '../src/index.ts'
 import type { SubagentPromptRequestId } from '../src/control-types.ts'
@@ -87,7 +88,7 @@ afterEach(async () => {
 /** Boot the full continuable stack: loop, persistence, providers, and subagents. */
 async function setupWith(
   adapter: LlmAdapter,
-  options: { persistence?: boolean; sessionQuery?: boolean; maxActiveSubagents?: number } = {},
+  options: { persistence?: boolean; sessionQuery?: boolean; maxActiveSubagents?: number; autoContinueMaxTokens?: number } = {},
 ) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
@@ -108,7 +109,10 @@ async function setupWith(
   await mountWorkingDirectoryFixture(ctx)
   if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
   subagentConfigs.set(ctx, await liveConfig(ctx, SubagentRuntime,
-    options.maxActiveSubagents === undefined ? {} : { maxActiveSubagents: options.maxActiveSubagents }))
+    {
+      ...options.maxActiveSubagents === undefined ? {} : { maxActiveSubagents: options.maxActiveSubagents },
+      ...options.autoContinueMaxTokens === undefined ? {} : { autoContinueMaxTokens: options.autoContinueMaxTokens },
+    }))
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   await ctx.plugin(SubagentFork, { providerName: 'fork' })
   ctx.llm.registerAdapter(['mock'], adapter)
@@ -116,7 +120,7 @@ async function setupWith(
   return { ctx, parent, disposePersistence, root, loop }
 }
 
-async function setup(script: Script, options: { persistence?: boolean } = {}) {
+async function setup(script: Script, options: { persistence?: boolean; autoContinueMaxTokens?: number } = {}) {
   const adapter = new MockAdapter(script)
   const booted = await setupWith(adapter, options)
   return { ...booted, adapter }
@@ -274,6 +278,17 @@ describe('continuable activation capacity', () => {
       await mountWorkingDirectoryFixture(ctx)
       if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
       await expect(ctx.plugin(SubagentRuntime, { maxActiveSubagents })).rejects.toThrow()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([-1, 1.5, 33])('rejects invalid automatic-continuation budget %s', async (autoContinueMaxTokens) => {
+    const ctx = new Context()
+    try {
+      await mountWorkingDirectoryFixture(ctx)
+      if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
+      await expect(ctx.plugin(SubagentRuntime, { autoContinueMaxTokens })).rejects.toThrow()
     } finally {
       await ctx.fiber.dispose()
     }
@@ -4055,6 +4070,147 @@ describe('continuable settlement delivery', () => {
     expect(settlementNotices(parent)[0]!.text).toBe(
       `Background subagent ${started.name} ran out of room before it finished.\nIts closing message:\nhalf an ans`,
     )
+  })
+
+  describe('automatic continuation after an output-token cut-off', () => {
+    function continuationCount(events: readonly SessionEvent[]): number {
+      return events.filter(event => event.type === 'user/message'
+        && event.data.source.kind === 'subagent-auto-continue').length
+    }
+
+    it('continues a max-tokens child once and settles completed with the continued answer', async () => {
+      const { ctx, parent } = await setup([
+        maxTokensResponse('half an ans'),
+        textResponse('the full answer'),
+        textResponse('parent ack'),
+      ], { autoContinueMaxTokens: 3 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.text).toBe(
+        `Background subagent ${started.name} finished and will do no further work unless you send it more.\nIts closing message:\nthe full answer`,
+      )
+      expect(settlementNotices(parent)[0]!.stopReason).toBe('completed')
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(1)
+    })
+
+    it('settles immediately when the continuation budget is explicitly zero', async () => {
+      const { ctx, parent } = await setup([maxTokensResponse('half an ans'), textResponse('parent ack')], { autoContinueMaxTokens: 0 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.text).toBe(
+        `Background subagent ${started.name} ran out of room before it finished.\nIts closing message:\nhalf an ans`,
+      )
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(0)
+    })
+
+    it('stops continuing once the budget is spent and settles max-tokens', async () => {
+      const { ctx, adapter, parent } = await setup([
+        maxTokensResponse('part one'),
+        maxTokensResponse('part two'),
+        textResponse('parent ack'),
+      ], { autoContinueMaxTokens: 1 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.text).toBe(
+        `Background subagent ${started.name} ran out of room before it finished.\nIts closing message:\npart two`,
+      )
+      expect(settlementNotices(parent)[0]!.stopReason).toBe('max-tokens')
+      expect(adapter.requests.filter(request => request.sessionId === started.childId)).toHaveLength(2)
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(1)
+    })
+
+    it('falls back to ordinary settlement when the continuation pre-check fails', async () => {
+      const { ctx, parent } = await setup([maxTokensResponse('half an ans'), textResponse('parent ack')], { autoContinueMaxTokens: 3 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      requireLocalActivation(managerState(ctx).resident.get(started.childId)!).outputFailure = { error: new Error('fold exploded') }
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.text).toBe(
+        `Background subagent ${started.name} failed before it finished.\nIt left no closing message.`,
+      )
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(0)
+    })
+
+    it('continues a caller-delivered local run and completes its awaited result without a parent notice', async () => {
+      const { ctx, parent } = await setup([
+        maxTokensResponse('half an ans'),
+        textResponse('the full answer'),
+      ], { autoContinueMaxTokens: 3 })
+      parkParent(ctx, parent)
+      const run = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+
+      await expect(run.result).resolves.toMatchObject({ stopReason: 'completed' })
+      expect((await run.result).output).toEqual(message('the full answer'))
+      await run.dispose()
+      await waitNoActivation(ctx, run.childId)
+      expect(settlementNotices(parent)).toEqual([])
+      const loaded = await loadStoredSession(ctx.sessionPersistence, run.childId)
+      expect(continuationCount(loaded.events)).toBe(1)
+    })
+
+    it('does not continue after a committed structured result, which settles completed with closed input', async () => {
+      const { ctx, parent } = await setup([
+        toolCallResponse('submit-call', STRUCTURED_OUTPUT_TOOL, { answer: 42 }),
+        textResponse('parent ack'),
+      ], { autoContinueMaxTokens: 3 })
+      const started = await ctx.subagents.startActivation({
+        ...startSpec(parent),
+        delivery: 'parent',
+        outputSchema: { type: 'object', properties: { answer: { type: 'number' } }, required: ['answer'] },
+      })
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.stopReason).toBe('completed')
+      expect(settlementNotices(parent)[0]!.text).toContain('Structured result: {"answer":42}')
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(0)
+    })
+
+    it('applies a live budget raise to the very next settlement decision', async () => {
+      const { ctx, parent } = await setup([
+        maxTokensResponse('half an ans'),
+        textResponse('the full answer'),
+        textResponse('parent ack'),
+      ], { autoContinueMaxTokens: 0 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      const { release, held } = await holdChildLock(ctx, started.childId)
+      await subagentConfigs.get(ctx)!.update({ autoContinueMaxTokens: 3 })
+      release()
+      await held
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.stopReason).toBe('completed')
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(1)
+    })
+
+    it('applies a live budget removal to the very next settlement decision', async () => {
+      const { ctx, parent } = await setup([maxTokensResponse('half an ans'), textResponse('parent ack')], { autoContinueMaxTokens: 3 })
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      const { release, held } = await holdChildLock(ctx, started.childId)
+      await subagentConfigs.get(ctx)!.update({ autoContinueMaxTokens: 0 })
+      release()
+      await held
+      await waitNoActivation(ctx, started.childId)
+
+      await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
+      expect(settlementNotices(parent)[0]!.stopReason).toBe('max-tokens')
+      const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
+      expect(continuationCount(loaded.events)).toBe(0)
+    })
   })
 
   it('tells the parent a policy-rejected delivery was declined, not finished', async () => {

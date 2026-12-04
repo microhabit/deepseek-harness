@@ -38,11 +38,54 @@ export interface SubagentSettledMessageSource {
   readonly senderSessionId: SessionId
 }
 
+/**
+ * Durable attribution for an automatic continuation the runtime queues into a
+ * local child that was cut off at its per-request output-token limit. A
+ * distinct kind from `user`, so logs and projections keep the requeue
+ * attributable to the runtime; the message itself still enters the model
+ * context as unprefixed user-role text, and its wording self-identifies as
+ * runtime-authored.
+ */
+export interface SubagentAutoContinueMessageSource {
+  readonly kind: 'subagent-auto-continue'
+  /** A runtime action shown without expanding the row (`notice` context form). */
+  readonly form: 'notice'
+  /** One-line account of what the runtime did. */
+  readonly summary: string
+  /** 1-based ordinal of this continuation within the residency epoch. */
+  readonly ordinal: number
+}
+
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'agent-message': AgentMessageSource
     'subagent-settled': SubagentSettledMessageSource
+    'subagent-auto-continue': SubagentAutoContinueMessageSource
   }
+}
+
+/**
+ * Build the runtime-authored continuation queued after a max-tokens turn ending.
+ * @param ordinal - 1-based continuation number inside this residency epoch.
+ * @returns the durable user-message representation delivered to the child.
+ */
+export function createAutoContinueMessage(ordinal: number): ReturnType<typeof createUserMessage> {
+  return createUserMessage({
+    content: [
+      {
+        type: 'text' as const,
+        text: 'This is the runtime: your previous reply was cut off by the per-request output-token '
+          + 'limit before the task was finished. Continue from where you stopped, finish the '
+          + 'remaining work, and then deliver your final answer.',
+      },
+    ],
+    source: {
+      kind: 'subagent-auto-continue' as const,
+      form: 'notice' as const,
+      summary: boundContextSummary('continued automatically after the output-token limit'),
+      ordinal,
+    },
+  })
 }
 
 /** Build durable attribution for one Agent message. */

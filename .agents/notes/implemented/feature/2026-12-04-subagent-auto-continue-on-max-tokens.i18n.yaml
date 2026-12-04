@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-04-subagent-auto-continue-on-max-tokens.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-04-subagent-auto-continue-on-max-tokens.md
+/agent-note-local-subagents-cut-off-at-the-output-token-limit-continue-automatically:
+  en: a111b087a83ab441
+  zh: c642a00bafa95a0a
+/agent-note-local-subagents-cut-off-at-the-output-token-limit-continue-automatically/problem:
+  en: 3a06e59d3800af07
+  zh: 0be6abe678a19dc5
+/agent-note-local-subagents-cut-off-at-the-output-token-limit-continue-automatically/decision:
+  en: 5f11179f316ea2ab
+  zh: b9de260066bccb7b
+/agent-note-local-subagents-cut-off-at-the-output-token-limit-continue-automatically/alternatives-considered:
+  en: 39981e4918cf5265
+  zh: af3bd107335281e4
+/agent-note-local-subagents-cut-off-at-the-output-token-limit-continue-automatically/consequences:
+  en: dc8c87e8e5ef8a85
+  zh: 78cdd49dacc3e9f3
