@@ -1,5 +1,6 @@
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,7 +8,8 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
@@ -46,6 +48,7 @@ const spillDir = mkdtempSync(join(tmpdir(), 'dsh-tool-bash-background-spec-'))
 async function setup() {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -76,13 +79,13 @@ function text(result: { content: { type: string; text?: string }[] }): string {
 }
 
 /** An owner with a mutable inbox, so a test can queue and announce a steer. */
-function registerSteerOwner(ctx: Context, sessionId: string) {
+async function registerSteerOwner(ctx: Context, sessionId: string) {
   const ownerId = brandString<SessionId>(sessionId)
   const owner: Agent = {
     id: ownerId,
     options: {},
-    session: Session.create(ownerId, undefined, {
-      version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+    session: await createUnpublishedSession(ctx, {
+      id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
     }),
     model: unsupportedModel(),
     inbox: createInboxStub(),
@@ -294,7 +297,7 @@ describe('foreground commands as jobs', () => {
 
   it('a user steer interrupts the foreground wait and hands the live command over to the background', async ({ task }) => {
     const ctx = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'steer-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'steer-owner')
     const pending = executeToolFixture(ctx, {
       signal: testToolSignal,
       callId: brandString<ToolCallId>('background-steer-owned'),
@@ -322,7 +325,7 @@ describe('foreground commands as jobs', () => {
 
   it('a plugin notice queued for the next step does not interrupt the foreground wait', async ({ task }) => {
     const ctx = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'steer-notice-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'steer-notice-owner')
     const pending = executeToolFixture(ctx, {
       signal: testToolSignal,
       callId: brandString<ToolCallId>('background-notice-owned'),
@@ -347,7 +350,7 @@ describe('foreground commands as jobs', () => {
 
   it('a producer-marked interrupt (approval channel) releases the foreground wait without borrowing the user kind', async ({ task }) => {
     const ctx = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'steer-interrupt-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'steer-interrupt-owner')
     const pending = executeToolFixture(ctx, {
       signal: testToolSignal,
       callId: brandString<ToolCallId>('background-interrupt-owned'),
@@ -374,7 +377,7 @@ describe('foreground commands as jobs', () => {
 
   it('a steer already queued when the call starts hands it over immediately', async ({ task }) => {
     const ctx = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'steer-prequeued-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'steer-prequeued-owner')
     insertNextStep(ctx, owner, inbox, { kind: 'user' }, '早就排着的插话')
     const pending = executeToolFixture(ctx, {
       signal: testToolSignal,
@@ -395,7 +398,7 @@ describe('foreground commands as jobs', () => {
 
   it('a user steer during preparation hands over the job instead of counting down to the preparation timeout', async ({ task }) => {
     const ctx = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'steer-prep-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'steer-prep-owner')
     // Preparation settles only when the job's own cancellation aborts it.
     vi.spyOn(ctx.shell, 'execute').mockImplementation(spec => new Promise((_resolve, reject) => {
       spec.signal?.addEventListener('abort', () => { reject(new Error('fixture preparation aborted')) }, { once: true })
@@ -576,8 +579,8 @@ describe('foreground commands as jobs', () => {
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
       model: unsupportedModel(),
       inbox: unsupportedInbox(),
@@ -643,6 +646,7 @@ describe('foreground commands as jobs', () => {
   it('keeps the plain timeout kill when keeping timed-out commands is configured off', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -704,8 +708,8 @@ describe('owned background output', () => {
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
       model: unsupportedModel(),
       inbox: unsupportedInbox(),

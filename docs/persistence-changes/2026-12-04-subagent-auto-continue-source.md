@@ -27,20 +27,20 @@ id: 2026-12-04-subagent-auto-continue-source
 baseline: false
 changes:
   - root: "event:agent/inbox/spliced"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "777f3c8045e562aa5e04f7d4bb526620b3f59ed857a9b89a6ceef249bf7b7d1d"
+    previous: "2026-11-24-session-auto-resume-source"
+    after: "c79556f581c79b6f0cc416cd60fc2106546a9f1b1e3118af6b5e514583105e30"
     decision: same-version
   - root: "event:developer/message"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "2730f1e9f8247dd09e3d499c1daa2865aefa85a88c9d79010cf6e76985daa833"
+    previous: "2026-11-24-session-auto-resume-source"
+    after: "02622133edf55cf5180466e8edb148a62056a170535401e52ee6c0017098a9c6"
     decision: same-version
   - root: "event:session/title-llm-request"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "4f3af3ff14fbed3de114e099150b9b6af81d94e1af347d079d5a4dbea0557a6e"
+    previous: "2026-11-24-session-auto-resume-source"
+    after: "92a65d503dad812481c75ea92cb66b79139229b933edf828c2b205e0420730ff"
     decision: same-version
   - root: "event:user/message"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "481bb20db8a9ca01f676289521d6f9ee82a6758458e97ad79f312907527bc826"
+    previous: "2026-11-24-session-auto-resume-source"
+    after: "fe8303c11e0576072babe8232cf691741ff1eaec4ae40973aa0f00c43963e4f5"
     decision: same-version
 ```
 

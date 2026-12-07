@@ -1,10 +1,12 @@
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
@@ -95,6 +97,7 @@ class FakePwsh extends ShellExecutor {
 async function setup() {
   const ctx = new Context()
   provideWorkingDirectoryFixture(ctx)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -129,13 +132,13 @@ async function until<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T
 }
 
 /** An owner with a mutable inbox, so a test can queue and announce a steer. */
-function registerSteerOwner(ctx: Context, sessionId: string) {
+async function registerSteerOwner(ctx: Context, sessionId: string) {
   const ownerId = brandString<SessionId>(sessionId)
   const owner: Agent = {
     id: ownerId,
     options: {},
-    session: Session.create(ownerId, undefined, {
-      version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+    session: await createUnpublishedSession(ctx, {
+      id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
     }),
     model: unsupportedModel(),
     inbox: createInboxStub(),
@@ -253,8 +256,8 @@ describe('owned background output (pwsh)', () => {
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
       model: unsupportedModel(),
       inbox: unsupportedInbox(),
@@ -504,8 +507,8 @@ describe('foreground commands as jobs (pwsh)', () => {
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
       model: unsupportedModel(),
       inbox: unsupportedInbox(),
@@ -547,7 +550,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a user steer interrupts the foreground wait and hands the live command over to the background', async () => {
     const { ctx, pwsh } = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-steer-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'pwsh-steer-owner')
     const scripted = observableProcess({ stdout: { text: 'early-steer\n' }, stderr: { text: '' } })
     pwsh.backgroundHandler = () => scripted.proc
     const pending = executeToolFixture(ctx, {
@@ -577,7 +580,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a plugin notice queued for the next step does not interrupt the foreground wait', async () => {
     const { ctx, pwsh } = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-notice-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'pwsh-notice-owner')
     const scripted = observableProcess()
     pwsh.backgroundHandler = () => scripted.proc
     const pending = executeToolFixture(ctx, {
@@ -604,7 +607,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a producer-marked interrupt (approval channel) releases the foreground wait without borrowing the user kind', async () => {
     const { ctx, pwsh } = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-interrupt-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'pwsh-interrupt-owner')
     const scripted = observableProcess({ stdout: { text: 'early-int\n' }, stderr: { text: '' } })
     pwsh.backgroundHandler = () => scripted.proc
     const pending = executeToolFixture(ctx, {
@@ -632,7 +635,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a steer already queued when the call starts hands it over immediately', async () => {
     const { ctx, pwsh } = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-prequeued-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'pwsh-prequeued-owner')
     const scripted = observableProcess()
     pwsh.backgroundHandler = () => scripted.proc
     insertNextStep(ctx, owner, inbox, { kind: 'user' }, '早就排着的插话')
@@ -655,7 +658,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a user steer during preparation hands over the job instead of counting down to the preparation timeout', async () => {
     const { ctx, pwsh } = await setup()
-    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-prep-owner')
+    const { owner, inbox } = await registerSteerOwner(ctx, 'pwsh-prep-owner')
     vi.spyOn(pwsh, 'execute').mockImplementation(spec => new Promise((_resolve, reject) => {
       spec.signal?.addEventListener('abort', () => { reject(new Error('fixture preparation aborted')) }, { once: true })
     }))
@@ -689,6 +692,7 @@ describe('foreground commands as jobs (pwsh)', () => {
     // and the call runs under the executor's deadline instead.
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -729,6 +733,7 @@ describe('foreground commands as jobs (pwsh)', () => {
   it('keeps the kill deadline and the plain timeout parameter when keeping timed-out commands is off', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
