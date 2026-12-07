@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-04-wait-releasing-input.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-04-wait-releasing-input.md
+/agent-note-wait-releasing-input-hands-foreground-shell-commands-to-the-background:
+  en: b9a3442c6cd45f66
+  zh: 162aeb65ec303fb4
+/agent-note-wait-releasing-input-hands-foreground-shell-commands-to-the-background/problem:
+  en: c6900ea326aa54d0
+  zh: 964eb5801accf7b2
+/agent-note-wait-releasing-input-hands-foreground-shell-commands-to-the-background/decision:
+  en: 40734b592d75b09c
+  zh: 6ca3f61cf859df9a
+/agent-note-wait-releasing-input-hands-foreground-shell-commands-to-the-background/alternatives-considered:
+  en: fb17f5c80180c0f4
+  zh: 59bebffc36871817
+/agent-note-wait-releasing-input-hands-foreground-shell-commands-to-the-background/consequences:
+  en: 179adf9a03aefa5f
+  zh: 0918c565aba036cf

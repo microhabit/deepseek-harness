@@ -26,6 +26,12 @@ declare module '@deepseek-ai/dsh-jobs' {
   }
 }
 
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'permission-broker': { readonly kind: 'permission-broker'; readonly interrupt?: boolean }
+  }
+}
+
 const testToolSignal = new AbortController().signal
 
 const agentRegistryDisposers = new WeakMap<Agent, () => Promise<void>>()
@@ -1568,6 +1574,24 @@ describe('released waits crossed by a settlement', () => {
       p.settle({ status: 'completed', detail: 'exit code: 0', result: 'final output' })
       expect(text(await pending)).toBe('partial\nfinal output\n[status: completed, exit code: 0]')
       expect(inject).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('releases the wait for a producer-marked interrupt and names its kind in the status', async () => {
+    const { ctx, owner, inject } = await releaseSetup()
+    try {
+      const { p, pending } = await awaitingRead(ctx, owner)
+      // The interrupt mark releases without borrowing the human `user` kind:
+      // the approval broker keeps its own attribution.
+      const message = createUserMessage({ content: [{ type: 'text', text: '待审批' }], source: { kind: 'permission-broker', interrupt: true } })
+      const nextStep = fakeInboxes.get(owner)
+      if (nextStep === undefined) throw new Error(`fake agent "${owner.id}" has no next-step inbox`)
+      nextStep.push(message)
+      emitAgentEvent(ctx, owner, 'agent/inbox/inserted', { message })
+      expect(text(await pending)).toBe('partial\n[status: running, interrupted: permission-broker]')
+      expect(inject).not.toHaveBeenCalled()
+      // Settle the fake producer so disposal need not wait on producer compliance.
+      p.settle({ status: 'killed' })
     } finally { await ctx.fiber.dispose() }
   })
 

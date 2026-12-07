@@ -397,6 +397,7 @@ interface ToolOutputMap {
     cwd: string;
     jobId: string;
     timeoutMs: number;
+    releasedBy?: string;
     output: string;
   } | {
     kind: "foreground";

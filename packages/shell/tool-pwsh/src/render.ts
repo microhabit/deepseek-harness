@@ -91,13 +91,17 @@ export function renderPwshResult(
  * point, so `job_output` continues exactly after it), then the still-running
  * marker. The `tool:jobs` system-prompt section explains how to follow up.
  * @param promoted - the promoted result value: the job id, the wait that
- *   expired, and the output so far.
+ *   expired, and the output so far; `releasedBy` names wait-releasing input
+ *   that ended the wait early ('user' for a chat steer, otherwise the
+ *   interrupting source kind).
  * @returns the model-facing text for a promoted call.
  */
-export function renderPwshPromoted(promoted: { jobId: string; timeoutMs: number; output: string }): string {
+export function renderPwshPromoted(promoted: { jobId: string; timeoutMs: number; output: string; releasedBy?: string }): string {
   const body = promoted.output.length > 0
     ? promoted.output.endsWith('\n') ? promoted.output : `${promoted.output}\n`
     : ''
+  if (promoted.releasedBy === 'user') return `${body}[user steered; still running; moved to background job ${promoted.jobId}]`
+  if (promoted.releasedBy !== undefined) return `${body}[interrupted: ${promoted.releasedBy}; still running; moved to background job ${promoted.jobId}]`
   return `${body}[still running after ${promoted.timeoutMs}ms; moved to background job ${promoted.jobId}]`
 }
 

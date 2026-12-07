@@ -84,6 +84,7 @@ kind: "package-reference"
 | [`src/view.ts`](src/view.ts) | 客户端安全叶子：`JobView`、`JobChunk`、`JobStatus` 与可合并扩展的 `JobKindMap` |
 | [`src/error.ts`](src/error.ts) | `JobError` 及其封闭的 `JOB_ERROR_CODES` 列表 |
 | [`src/archive-admission.ts`](src/archive-admission.ts) | Workspace 注册表归档准入中的 `job` 族，由接缝构造函数为每个实现安装 |
+| [`src/wait-release.ts`](src/wait-release.ts) | `releasesWaitOnInput`：阻塞等待共用的让位谓词（用户 steer 或生产方标记的 `source.interrupt === true`） |
 
 ### 服务操作
 

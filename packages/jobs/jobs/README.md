@@ -84,6 +84,7 @@ This section explains the design decisions behind the contract and points at the
 | [`src/view.ts`](src/view.ts) | Client-safe leaf: `JobView`, `JobChunk`, `JobStatus`, and the merge-extensible `JobKindMap` |
 | [`src/error.ts`](src/error.ts) | `JobError` and its closed `JOB_ERROR_CODES` list |
 | [`src/archive-admission.ts`](src/archive-admission.ts) | The `job` family of the Workspace registry's archive admission, installed by the seam's constructor for every implementation |
+| [`src/wait-release.ts`](src/wait-release.ts) | `releasesWaitOnInput`: the shared wait-release predicate blocking waits consume (user steer or producer-marked `source.interrupt === true`) |
 
 ### Service operations
 

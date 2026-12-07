@@ -18,6 +18,7 @@ import { TextRetainer } from '@deepseek-ai/dsh-output-retention'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { JobId } from '@deepseek-ai/dsh-jobs'
+import { releasesWaitOnInput } from '@deepseek-ai/dsh-jobs'
 import type { JobEvent, JobView, JobRead } from '@deepseek-ai/dsh-jobs'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -475,22 +476,23 @@ export function apply(ctx: Context, config: Config): void {
       try {
         if (args.wait === true) {
           const input = new AbortController()
-          // FIXME: this treats an inbox insertion whose source is `user` as a
-          // user steer, but the source only says who authored the message: hooks,
-          // subagents, and future hosts also deliver current-step input, and a
-          // plugin may label its own context as `user`. The decision to stop
-          // waiting belongs to the operation that delivered the input, not to
-          // this consumer; a shared steer signal (a broadcast or AbortSignal
-          // raised by the user-input entry points) should let waiters subscribe
-          // and decide locally instead. Tracked in #5965.
+          // FIXME: the decision to stop waiting belongs to the operation that
+          // delivered the input, not to this consumer; a shared steer signal (a
+          // broadcast or AbortSignal raised by the user-input entry points)
+          // should let waiters subscribe and decide locally instead. Tracked in
+          // #5965. The interim contract is dsh-jobs' `releasesWaitOnInput`: a
+          // user steer releases, and a producer may mark its own message with
+          // `source.interrupt === true` (an approval broker must never borrow
+          // the `user` kind — that kind is human-attested elsewhere).
           const checkInput = (): void => {
-            // Only a user-authored message releases the wait. Other current-step
+            // Only wait-releasing input releases the wait. Other current-step
             // inputs — completion notices and injected context — stay queued for
             // the next step instead of interrupting a wait the user did not.
-            if (agent === undefined || !agent.inbox.nextStep.some(message => message.source.kind === 'user')) return
+            const releasing = agent === undefined ? undefined : agent.inbox.nextStep.find(releasesWaitOnInput)
+            if (releasing === undefined) return
             if (endReleasedRead === undefined) {
               endReleasedRead = beginReleasedRead(id)
-              releasedBy = 'user steered'
+              releasedBy = releasing.source.kind === 'user' ? 'user steered' : `interrupted: ${releasing.source.kind}`
             }
             input.abort()
           }

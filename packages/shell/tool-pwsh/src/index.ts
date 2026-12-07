@@ -29,6 +29,7 @@ import { defineTool, TOOL_ABORTED, ToolArgsError, ToolContextUnavailableError } 
 import type { GenericCallView, TerminalCallView, ToolDefinition, ToolExecution, ToolResult, ToolResultView } from '@deepseek-ai/dsh-tools'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { JobId, JobRegistry, JobView } from '@deepseek-ai/dsh-jobs'
+import { releasesWaitOnInput } from '@deepseek-ai/dsh-jobs'
 import type {} from '@deepseek-ai/dsh-shell-env'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandbox'
@@ -39,6 +40,7 @@ import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellRunResult } 
 import { parseExitStatus } from '@deepseek-ai/dsh-shell'
 import { processJob, processOutcome, processSources, ringDelta } from './background.ts'
 import type { ProcessJobHooks } from './background.ts'
+import type { Inbox } from '@deepseek-ai/dsh-agent'
 import { renderPwshJobRead, renderPwshPromoted, renderPwshResult } from './render.ts'
 import type { RenderablePwshResult } from './render.ts'
 
@@ -366,17 +368,52 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (settled.status !== 'running' && settled.status !== 'stopping') registry.remove(attached.id, owner)
         return settled
       }
+      // Wait-releasing input (dsh-jobs' `releasesWaitOnInput`: a user steer,
+      // or a message its producer marked with `source.interrupt === true`,
+      // such as an approval request) ends the WAIT, never the command: the
+      // call hands the live job over to the background instead of holding the
+      // step. Plugin notices and injected context carry no mark, stay queued
+      // for the next step, and never interrupt a wait. The FIXME at
+      // dsh-tool-jobs (#5965) tracks replacing these per-site subscriptions
+      // with a shared steer signal.
+      const agent = exec.agent
+      const steerInput = new AbortController()
+      // Event-only and fixture agents may carry no inbox at runtime; an
+      // absent inbox means nothing can be queued, hence nothing releases.
+      let releasedBy: string | undefined
+      const releaseOnInput = (): void => {
+        if (releasedBy !== undefined) return
+        const releasing = (agent as { readonly inbox?: Inbox } | undefined)?.inbox?.nextStep.find(releasesWaitOnInput)
+        if (releasing === undefined) return
+        releasedBy = releasing.source.kind
+        steerInput.abort()
+      }
+      const unwatchInput = agent === undefined ? () => {} : ctx.on('agent/inbox/inserted', ({ agent: subject }) => {
+        if (subject === agent) releaseOnInput()
+      })
       let view: JobView
       try {
-        view = await registry.wait(attached.id, timeoutMs, owner, exec.signal)
+        releaseOnInput()
+        view = await registry.wait(attached.id, timeoutMs, owner, AbortSignal.any([exec.signal, steerInput.signal]))
       } catch {
-        // A wait on the caller's own live job rejects only for the caller's
-        // abort: the model's call is over, so the command goes with it, as
-        // under the deadline kill.
-        await stop('tool call aborted')
-        throw toolAborted()
+        // The branch key is the signal pair, not the error's identity: this
+        // wait rejects only for aborts under its own contract (an invalid
+        // timeout would have thrown before the job started). A wait release
+        // is not a caller abort: the command keeps its job and the call hands
+        // over with the current projection.
+        if (steerInput.signal.aborted && !exec.signal.aborted) {
+          view = registry.get(attached.id, owner)
+        } else {
+          // A wait on the caller's own live job rejects only for the caller's
+          // abort: the model's call is over, so the command goes with it, as
+          // under the deadline kill.
+          await stop('tool call aborted')
+          throw toolAborted()
+        }
+      } finally {
+        unwatchInput()
       }
-      if ((view.status === 'running' || view.status === 'stopping') && attached.process() === undefined) {
+      if ((view.status === 'running' || view.status === 'stopping') && attached.process() === undefined && releasedBy === undefined) {
         // The wait expired while preparation still ran: nothing is running
         // to keep, so this is the deadline's preparation timeout, with the
         // settled empty result the executor's own deadline would have given.
@@ -395,15 +432,16 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
       if (view.status === 'running' || view.status === 'stopping') {
-        // The wait timed out: the job keeps running. One consuming read seeds
-        // the result with the output so far, so `job_output` continues exactly
-        // where this result stops.
+        // The wait timed out or wait-releasing input ended it: the job keeps
+        // running. One consuming read seeds the result with the output so
+        // far, so `job_output` continues exactly where this result stops.
         const read = registry.read(attached.id, owner)
         return {
           kind: 'promoted' as const,
           cwd: spec.workdir,
           jobId: attached.id,
           timeoutMs,
+          ...releasedBy !== undefined ? { releasedBy } : {},
           output: renderPwshJobRead(
             ringDelta(read.chunks), read.lossy, read.job.output.spillPaths ?? [], attached.process()?.sandbox, escalationModes,
           ),
@@ -483,6 +521,8 @@ export function apply(ctx: Context, config: Config = {}): void {
                 cwd: { type: 'string', required: true },
                 jobId: { type: 'string', required: true },
                 timeoutMs: { type: 'number', required: true },
+                /** Present when wait-releasing input ended the wait early: 'user' for a chat steer, otherwise the interrupting kind. */
+                releasedBy: { type: 'string' },
                 output: { type: 'string', required: true },
               },
             },

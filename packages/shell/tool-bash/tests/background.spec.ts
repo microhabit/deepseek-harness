@@ -6,14 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
-import AgentRegistry from '@deepseek-ai/dsh-agent'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentRegistry, { emitAgentEvent } from '@deepseek-ai/dsh-agent'
+import type { Agent, Inbox } from '@deepseek-ai/dsh-agent'
+import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox, createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import type { JobId } from '@deepseek-ai/dsh-jobs'
 import * as ToolTasks from '@deepseek-ai/dsh-tool-jobs'
@@ -26,6 +26,12 @@ import { processSources, ringDelta } from '../src/background.ts'
 import { renderPromoted } from '../src/render.ts'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import { brandString } from '@deepseek-ai/dsh-brand'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'permission-broker': { readonly kind: 'permission-broker'; readonly interrupt?: boolean }
+  }
+}
 
 // Readiness polling stays on wall time while a test controls the execution deadline.
 const pollingTimeout = setTimeout
@@ -67,6 +73,40 @@ function call(ctx: Context, args: Record<string, unknown>) {
 
 function text(result: { content: { type: string; text?: string }[] }): string {
   return result.content.filter(block => block.type === 'text').map(block => block.text).join('')
+}
+
+/** An owner with a mutable inbox, so a test can queue and announce a steer. */
+function registerSteerOwner(ctx: Context, sessionId: string) {
+  const ownerId = brandString<SessionId>(sessionId)
+  const owner: Agent = {
+    id: ownerId,
+    options: {},
+    session: Session.create(ownerId, undefined, {
+      version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+    }),
+    model: unsupportedModel(),
+    inbox: createInboxStub(),
+    status: 'idle',
+    ctx,
+    send: () => {},
+    followup: () => {},
+    steer: () => {},
+    inject: () => {},
+    cancel: () => {},
+    runMaintenance: task => task(new AbortController().signal),
+    whenIdle: () => Promise.resolve(),
+  }
+  ctx.agents.register(owner)
+  return { owner, inbox: owner.inbox }
+}
+
+type SteerSource = Parameters<typeof createUserMessage>[0]['source']
+
+/** Durably queue one next-step message and publish its live insertion, as `ReactLoopInbox` does. */
+function insertNextStep(ctx: Context, owner: Agent, inbox: Inbox, source: SteerSource, content: string): void {
+  const message = createUserMessage({ content: [{ type: 'text', text: content }], source })
+  inbox.append('next-step', message)
+  emitAgentEvent(ctx, owner, 'agent/inbox/inserted', { message })
 }
 
 async function until<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T> {
@@ -250,6 +290,140 @@ describe('foreground commands as jobs', () => {
       capture.mockRestore()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('a user steer interrupts the foreground wait and hands the live command over to the background', async ({ task }) => {
+    const ctx = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'steer-owner')
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('background-steer-owned'),
+      name: 'bash',
+      arguments: { command: 'printf "early-steer\\n"; sleep 30', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0], task.timeout)
+    await until(() => retainedText(ctx, job.id, owner).includes('early-steer') ? true : undefined, task.timeout)
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '看一下别的')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    const body = text(result)
+    expect(body).toContain('early-steer')
+    expect(body).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    // The hand-over never kills the command: still running, and the embedded
+    // read consumed the early output exactly once.
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.read(job.id, owner.id).chunks).toEqual([])
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'killed' ? true : undefined, task.timeout)
+  })
+
+  it('a plugin notice queued for the next step does not interrupt the foreground wait', async ({ task }) => {
+    const ctx = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'steer-notice-owner')
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('background-notice-owned'),
+      name: 'bash',
+      arguments: { command: 'sleep 30', description: 'test command', timeoutMs: 250 },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0], task.timeout)
+    insertNextStep(ctx, owner, inbox, { kind: 'tool-jobs', form: 'notice', summary: 'notice' }, 'notice')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted' })
+    expect('releasedBy' in (result.value as object)).toBe(false)
+    const body = text(result)
+    expect(body).toContain(`[still running after 250ms; moved to background job ${job.id}]`)
+    expect(body).not.toContain('user steered')
+    expect(body).not.toContain('interrupted:')
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'killed' ? true : undefined, task.timeout)
+  })
+
+  it('a producer-marked interrupt (approval channel) releases the foreground wait without borrowing the user kind', async ({ task }) => {
+    const ctx = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'steer-interrupt-owner')
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('background-interrupt-owned'),
+      name: 'bash',
+      arguments: { command: 'printf "early-int\\n"; sleep 30', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0], task.timeout)
+    await until(() => retainedText(ctx, job.id, owner).includes('early-int') ? true : undefined, task.timeout)
+    insertNextStep(ctx, owner, inbox, { kind: 'permission-broker', interrupt: true }, '待审批')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'permission-broker' })
+    const body = text(result)
+    expect(body).toContain('early-int')
+    expect(body).toContain(`[interrupted: permission-broker; still running; moved to background job ${job.id}]`)
+    // The mark releases without attesting humanity: the message keeps its own kind.
+    expect(body).not.toContain('user steered')
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'killed' ? true : undefined, task.timeout)
+  })
+
+  it('a steer already queued when the call starts hands it over immediately', async ({ task }) => {
+    const ctx = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'steer-prequeued-owner')
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '早就排着的插话')
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('background-steer-prequeued'),
+      name: 'bash',
+      arguments: { command: 'printf "prequeued\\n"; sleep 30', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0], task.timeout)
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    expect(text(result)).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'killed' ? true : undefined, task.timeout)
+  })
+
+  it('a user steer during preparation hands over the job instead of counting down to the preparation timeout', async ({ task }) => {
+    const ctx = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'steer-prep-owner')
+    // Preparation settles only when the job's own cancellation aborts it.
+    vi.spyOn(ctx.shell, 'execute').mockImplementation(spec => new Promise((_resolve, reject) => {
+      spec.signal?.addEventListener('abort', () => { reject(new Error('fixture preparation aborted')) }, { once: true })
+    }))
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('background-steer-prep'),
+      name: 'bash',
+      arguments: { command: 'sleep 30', description: 'test command', timeoutMs: 250 },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0], task.timeout)
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '准备阶段就来插话')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    const body = text(result)
+    expect(body).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    // The `!releasedBy` guard kept this from the preparation-timeout kill: the
+    // still-preparing command becomes a background job, never killed.
+    expect(body).not.toContain('timed out')
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => {
+      const status = ctx.jobs.get(job.id, owner.id).status
+      return status === 'killed' || status === 'failed' ? true : undefined
+    }, task.timeout)
   })
 
   it('a command that finishes within the wait returns the foreground result and leaves no job behind', async () => {
@@ -509,6 +683,17 @@ describe('renderPromoted', () => {
       .toContain('partial\n[still running after 250ms; moved to background job bash-7]')
     expect(renderPromoted({ jobId: 'bash-7', timeoutMs: 250, output: 'line\n' }))
       .toContain('line\n[still running after 250ms')
+  })
+  it('pins the hand-over text for a user steer and a marked interrupt', () => {
+    expect(renderPromoted({ jobId: 'bash-7', timeoutMs: 120_000, output: '', releasedBy: 'user' })).toBe(
+      '[user steered; still running; moved to background job bash-7]',
+    )
+    expect(renderPromoted({ jobId: 'bash-7', timeoutMs: 250, output: 'partial', releasedBy: 'user' })).toBe(
+      'partial\n[user steered; still running; moved to background job bash-7]',
+    )
+    expect(renderPromoted({ jobId: 'bash-7', timeoutMs: 250, output: '', releasedBy: 'permission-broker' })).toBe(
+      '[interrupted: permission-broker; still running; moved to background job bash-7]',
+    )
   })
 })
 

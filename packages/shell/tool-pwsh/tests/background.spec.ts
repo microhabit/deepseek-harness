@@ -3,14 +3,14 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import { Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
-import AgentRegistry from '@deepseek-ai/dsh-agent'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentRegistry, { emitAgentEvent } from '@deepseek-ai/dsh-agent'
+import type { Agent, Inbox } from '@deepseek-ai/dsh-agent'
+import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox, createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolTasks from '@deepseek-ai/dsh-tool-jobs'
 import { SandboxPreparationError } from '@deepseek-ai/dsh-sandbox'
@@ -21,6 +21,12 @@ import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import { processSources, ringDelta } from '../src/background.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'permission-broker': { readonly kind: 'permission-broker'; readonly interrupt?: boolean }
+  }
+}
 
 const testToolSignal = new AbortController().signal
 
@@ -120,6 +126,40 @@ async function until<T>(read: () => T | undefined, timeoutMs = 5_000): Promise<T
     await new Promise(resolve => setTimeout(resolve, 5))
   }
   throw new Error('condition not reached before timeout')
+}
+
+/** An owner with a mutable inbox, so a test can queue and announce a steer. */
+function registerSteerOwner(ctx: Context, sessionId: string) {
+  const ownerId = brandString<SessionId>(sessionId)
+  const owner: Agent = {
+    id: ownerId,
+    options: {},
+    session: Session.create(ownerId, undefined, {
+      version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+    }),
+    model: unsupportedModel(),
+    inbox: createInboxStub(),
+    status: 'idle',
+    ctx,
+    send: () => {},
+    followup: () => {},
+    steer: () => {},
+    inject: () => {},
+    cancel: () => {},
+    runMaintenance: task => task(new AbortController().signal),
+    whenIdle: () => Promise.resolve(),
+  }
+  ctx.agents.register(owner)
+  return { owner, inbox: owner.inbox }
+}
+
+type SteerSource = Parameters<typeof createUserMessage>[0]['source']
+
+/** Durably queue one next-step message and publish its live insertion, as `ReactLoopInbox` does. */
+function insertNextStep(ctx: Context, owner: Agent, inbox: Inbox, source: SteerSource, content: string): void {
+  const message = createUserMessage({ content: [{ type: 'text', text: content }], source })
+  inbox.append('next-step', message)
+  emitAgentEvent(ctx, owner, 'agent/inbox/inserted', { message })
 }
 
 describe('background pwsh output', () => {
@@ -505,6 +545,144 @@ describe('foreground commands as jobs (pwsh)', () => {
     expect(settled.detail).toBe('signal: SIGTERM; test cleanup')
   })
 
+  it('a user steer interrupts the foreground wait and hands the live command over to the background', async () => {
+    const { ctx, pwsh } = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-steer-owner')
+    const scripted = observableProcess({ stdout: { text: 'early-steer\n' }, stderr: { text: '' } })
+    pwsh.backgroundHandler = () => scripted.proc
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-steer-owned'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0])
+    await until(() => ctx.jobs.readAt(job.id, 0, owner.id).chunks.some(chunk => chunk.text.includes('early-steer')) ? true : undefined)
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '看一下别的')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    const body = (result.content[0] as { text: string }).text
+    expect(body).toContain('early-steer')
+    expect(body).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    // The hand-over never kills the command: still running, and the embedded
+    // read consumed the early output exactly once.
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.read(job.id, owner.id).chunks).toEqual([])
+    scripted.finish()
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'completed' ? true : undefined)
+  })
+
+  it('a plugin notice queued for the next step does not interrupt the foreground wait', async () => {
+    const { ctx, pwsh } = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-notice-owner')
+    const scripted = observableProcess()
+    pwsh.backgroundHandler = () => scripted.proc
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-notice-owned'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 250 },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0])
+    insertNextStep(ctx, owner, inbox, { kind: 'tool-jobs', form: 'notice', summary: 'notice' }, 'notice')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted' })
+    expect('releasedBy' in (result.value as object)).toBe(false)
+    const body = (result.content[0] as { text: string }).text
+    expect(body).toContain(`[still running after 250ms; moved to background job ${job.id}]`)
+    expect(body).not.toContain('user steered')
+    expect(body).not.toContain('interrupted:')
+    scripted.finish()
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'completed' ? true : undefined)
+  })
+
+  it('a producer-marked interrupt (approval channel) releases the foreground wait without borrowing the user kind', async () => {
+    const { ctx, pwsh } = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-interrupt-owner')
+    const scripted = observableProcess({ stdout: { text: 'early-int\n' }, stderr: { text: '' } })
+    pwsh.backgroundHandler = () => scripted.proc
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-interrupt-owned'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0])
+    await until(() => ctx.jobs.readAt(job.id, 0, owner.id).chunks.some(chunk => chunk.text.includes('early-int')) ? true : undefined)
+    insertNextStep(ctx, owner, inbox, { kind: 'permission-broker', interrupt: true }, '待审批')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'permission-broker' })
+    const body = (result.content[0] as { text: string }).text
+    expect(body).toContain('early-int')
+    expect(body).toContain(`[interrupted: permission-broker; still running; moved to background job ${job.id}]`)
+    expect(body).not.toContain('user steered')
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    scripted.finish()
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'completed' ? true : undefined)
+  })
+
+  it('a steer already queued when the call starts hands it over immediately', async () => {
+    const { ctx, pwsh } = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-prequeued-owner')
+    const scripted = observableProcess()
+    pwsh.backgroundHandler = () => scripted.proc
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '早就排着的插话')
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-steer-prequeued'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command' },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0])
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    expect((result.content[0] as { text: string }).text).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    scripted.finish()
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'completed' ? true : undefined)
+  })
+
+  it('a user steer during preparation hands over the job instead of counting down to the preparation timeout', async () => {
+    const { ctx, pwsh } = await setup()
+    const { owner, inbox } = registerSteerOwner(ctx, 'pwsh-prep-owner')
+    vi.spyOn(pwsh, 'execute').mockImplementation(spec => new Promise((_resolve, reject) => {
+      spec.signal?.addEventListener('abort', () => { reject(new Error('fixture preparation aborted')) }, { once: true })
+    }))
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-steer-prep'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 250 },
+      agent: owner,
+    })
+    const job = await until(() => ctx.jobs.list(owner.id)[0])
+    insertNextStep(ctx, owner, inbox, { kind: 'user' }, '准备阶段就来插话')
+    const result = await pending
+    expect(result.isError).toBe(false)
+    if (result.isError) throw new Error('expected a tool result')
+    expect(result.value).toMatchObject({ kind: 'promoted', releasedBy: 'user' })
+    const body = (result.content[0] as { text: string }).text
+    expect(body).toContain(`[user steered; still running; moved to background job ${job.id}]`)
+    expect(body).not.toContain('timed out')
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => {
+      const status = ctx.jobs.get(job.id, owner.id).status
+      return status === 'killed' || status === 'failed' ? true : undefined
+    })
+  })
+
   it('runs under the deadline kill when no job controller serves the owner', async () => {
     // The same composition minus dsh-tool-jobs: the registry exists, so the
     // job-backed variant is registered, but admission refuses at the start
@@ -603,6 +781,17 @@ describe('renderPwshPromoted', () => {
       .toContain('partial\n[still running after 250ms; moved to background job pwsh-7]')
     expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 250, output: 'line\n' }))
       .toContain('line\n[still running after 250ms')
+  })
+  it('pins the hand-over text for a user steer and a marked interrupt', () => {
+    expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 120_000, output: '', releasedBy: 'user' })).toBe(
+      '[user steered; still running; moved to background job pwsh-7]',
+    )
+    expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 250, output: 'partial', releasedBy: 'user' })).toBe(
+      'partial\n[user steered; still running; moved to background job pwsh-7]',
+    )
+    expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 250, output: '', releasedBy: 'permission-broker' })).toBe(
+      '[interrupted: permission-broker; still running; moved to background job pwsh-7]',
+    )
   })
 })
 
