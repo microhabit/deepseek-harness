@@ -193,6 +193,29 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.requests[0]).not.toHaveProperty('dsh_plugin_packages')
   })
 
+  it('forwards profile temperature and samplingParams, request-level temperature winning', async () => {
+    const server = await mockServer([{ events: textEvents }, { events: textEvents }])
+    const ctx = await harness(server.url, {
+      temperature: 1.0,
+      samplingParams: { top_p: 0.95, min_p: 0.01 },
+    })
+
+    await assemble(ctx, { model: 'deepseek-v4-pro', messages: [] })
+    expect(server.requests[0]).toMatchObject({ temperature: 1.0, top_p: 0.95, min_p: 0.01 })
+
+    await assemble(ctx, { model: 'deepseek-v4-pro', messages: [], temperature: 0.2 })
+    expect(server.requests[1]).toMatchObject({ temperature: 0.2, top_p: 0.95 })
+  })
+
+  it('omits sampling fields the profile does not configure', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = await harness(server.url)
+
+    await assemble(ctx, { model: 'deepseek-v4-pro', messages: [] })
+    expect(server.requests[0]).not.toHaveProperty('temperature')
+    expect(server.requests[0]).not.toHaveProperty('top_p')
+  })
+
   it('routes OpenCode Go requests by Session id through its required session header', async () => {
     const server = await mockServer([{ events: textEvents }, { events: textEvents }])
     const ctx = new Context()

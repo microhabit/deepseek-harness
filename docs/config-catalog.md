@@ -2742,7 +2742,7 @@ export interface Config {
 
 - `inject`: `llm`
 - `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-pi-ai/src/config.ts:259`](../packages/llm/llm-pi-ai/src/config.ts)
+- `source`: [`packages/llm/llm-pi-ai/src/config.ts:276`](../packages/llm/llm-pi-ai/src/config.ts)
 
 ```ts config-catalog
 /** Plugin configuration: the provider routes this instance owns. */
@@ -2821,6 +2821,23 @@ export interface PiAiProviderProfile {
   reasoning?: ModelThinkingLevel
   /** Token budgets used by reasoning providers that support them. */
   thinkingBudgets?: ThinkingBudgets
+  /**
+   * Sampling temperature forwarded with every request on this route. A
+   * request-level `GenerateOptions.temperature` still wins; omission sends no
+   * temperature at all, leaving the server's default — which third-party
+   * gateways size freely — in charge.
+   */
+  temperature?: number
+  /**
+   * Vendor sampling fields (`top_p`, `top_k`, `min_p`, …) that pi-ai's
+   * OpenAI-family adapters merge verbatim into the request body; adapters of
+   * other protocols ignore them. Keys and values travel unchecked — only the
+   * serving stack knows which of its sampler knobs they name. Never repeat a
+   * first-class request field here (`temperature`, `max_tokens`, `messages`,
+   * `model`, `stream`, `tools`): pi-ai merges these params last, so such a
+   * key would silently override the request proper.
+   */
+  samplingParams?: Record<string, unknown>
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
   /** Streaming transport preference. */

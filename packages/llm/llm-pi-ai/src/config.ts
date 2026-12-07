@@ -168,6 +168,23 @@ export interface PiAiProviderProfile {
   reasoning?: ModelThinkingLevel
   /** Token budgets used by reasoning providers that support them. */
   thinkingBudgets?: ThinkingBudgets
+  /**
+   * Sampling temperature forwarded with every request on this route. A
+   * request-level `GenerateOptions.temperature` still wins; omission sends no
+   * temperature at all, leaving the server's default — which third-party
+   * gateways size freely — in charge.
+   */
+  temperature?: number
+  /**
+   * Vendor sampling fields (`top_p`, `top_k`, `min_p`, …) that pi-ai's
+   * OpenAI-family adapters merge verbatim into the request body; adapters of
+   * other protocols ignore them. Keys and values travel unchecked — only the
+   * serving stack knows which of its sampler knobs they name. Never repeat a
+   * first-class request field here (`temperature`, `max_tokens`, `messages`,
+   * `model`, `stream`, `tools`): pi-ai merges these params last, so such a
+   * key would silently override the request proper.
+   */
+  samplingParams?: Record<string, unknown>
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
   /** Streaming transport preference. */
@@ -384,6 +401,8 @@ const profile = z.object({
   headers: z.dict(z.string()),
   reasoning: z.union(THINKING_LEVELS),
   thinkingBudgets,
+  temperature: z.number().min(0).max(2),
+  samplingParams: z.dict(z.any()),
   cacheRetention: z.union(['none', 'short', 'long']),
   transport: z.union(['sse', 'websocket', 'websocket-cached', 'auto']),
   timeoutMs: z.natural(),
