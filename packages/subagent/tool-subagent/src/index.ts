@@ -227,7 +227,7 @@ export function apply(ctx: Context, config: Config): void {
       description: wording.description
         + ' This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing.'
         + (subagentProvider.prepareContinuable !== undefined
-          ? ' Use `send_message` to steer it while running or continue its conversation after it finishes.'
+          ? ' Use `send_message` to steer it while running or continue its conversation after it finishes. If it fails, continue the same agent with `send_message` rather than spawning a replacement or redoing its work yourself: it retains the full history of what it already executed, and repeated side effects may be unsafe. Start a new agent only when the task itself must restart.'
           : ' This backend does not accept follow-up messages.')
         + (modelSelectionEnabled && subagentProvider.inheritsParentContext
           ? ' Changing the route can prevent provider-side reuse of the inherited conversation prefix.'

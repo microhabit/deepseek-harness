@@ -4143,7 +4143,7 @@ describe('continuable settlement delivery', () => {
 
       await vi.waitFor(() => { expect(settlementNotices(parent)).toHaveLength(1) })
       expect(settlementNotices(parent)[0]!.text).toBe(
-        `Background subagent ${started.name} failed before it finished.\nIt left no closing message.`,
+        `Background subagent ${started.name} failed before it finished. You can continue it with \`send_message\`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.\nIt left no closing message.`,
       )
       const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
       expect(continuationCount(loaded.events)).toBe(0)
@@ -4234,7 +4234,7 @@ describe('continuable settlement delivery', () => {
       output: [], stopReason: 'error', diagnostic: 'Subagent failure (code: RATE_LIMIT; HTTP status: 429)',
     })
     expect(settlementNotices(parent)[0]!.text).toBe(
-      `Background subagent ${started.name} failed before it finished.\nIt left no closing message.\n`
+      `Background subagent ${started.name} failed before it finished. You can continue it with \`send_message\`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.\nIt left no closing message.\n`
       + 'Subagent failure (code: RATE_LIMIT; HTTP status: 429)',
     )
   })
@@ -4289,7 +4289,7 @@ describe('continuable settlement delivery', () => {
     const child = await loadStoredSession(ctx.sessionPersistence, started.childId)
     expect(hasUserText(child.events, 'second task')).toBe(false)
     expect(settlementNotices(parent)[0]!.text).toBe(
-      `Background subagent ${started.name} failed before it finished.\nIts closing message:\nthe answer\n`
+      `Background subagent ${started.name} failed before it finished. You can continue it with \`send_message\`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.\nIts closing message:\nthe answer\n`
       + 'Subagent failure (code: UNKNOWN)',
     )
   })

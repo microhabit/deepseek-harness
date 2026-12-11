@@ -162,7 +162,9 @@ function settlementSummary(childName: string, stopReason: SubagentResult['stopRe
     case 'refusal':
       return `${subject} declined the task.`
     case 'error':
-      return `${subject} failed before it finished.`
+      return continuable
+        ? `${subject} failed before it finished. You can continue it with \`send_message\`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.`
+        : `${subject} failed before it finished.`
     /* v8 ignore next 4 -- `SubagentResult['stopReason']` is merge-extensible, so this arm
      * needs a backend that adds a variant; an unnameable ending is reported as unfinished
      * rather than silently as success. */

@@ -14,7 +14,7 @@
   - text: 子智能体执行失败
   - time: {{clock}}
 - paragraph: 这条通知触发了本轮回复。
-- text: Background subagent agent-1 failed before it finished.Its closing message:## Research result The original child reply stays available.
+- text: Background subagent agent-1 failed before it finished. You can continue it with `send_message`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.Its closing message:## Research result The original child reply stays available.
 
 - button "子智能体已达 token 上限 {{clock}}" [expanded]:
   - text: 子智能体已达 token 上限

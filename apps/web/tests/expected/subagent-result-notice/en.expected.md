@@ -14,7 +14,7 @@
   - text: Subagent run failed
   - time: {{clock}}
 - paragraph: This notification triggered this response.
-- text: Background subagent agent-1 failed before it finished.Its closing message:## Research result The original child reply stays available.
+- text: Background subagent agent-1 failed before it finished. You can continue it with `send_message`; it retains the full history of what it already executed, so prefer continuing it over redoing its work - repeated side effects may be unsafe.Its closing message:## Research result The original child reply stays available.
 
 - button "Subagent reached the token limit {{clock}}" [expanded]:
   - text: Subagent reached the token limit
