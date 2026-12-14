@@ -27,20 +27,20 @@ id: 2026-12-04-subagent-auto-continue-source
 baseline: false
 changes:
   - root: "event:agent/inbox/spliced"
-    previous: "2026-11-24-session-auto-resume-source"
-    after: "c79556f581c79b6f0cc416cd60fc2106546a9f1b1e3118af6b5e514583105e30"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "b113f6c9802eb1b0014351f12acb311ba5d9b9443ae1065edf9f866ad109e787"
     decision: same-version
   - root: "event:developer/message"
-    previous: "2026-11-24-session-auto-resume-source"
-    after: "02622133edf55cf5180466e8edb148a62056a170535401e52ee6c0017098a9c6"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "a0067d21c665fbcd5bf66840a676a334b1b0b02227051b66f9f8bcd152b85936"
     decision: same-version
   - root: "event:session/title-llm-request"
-    previous: "2026-11-24-session-auto-resume-source"
-    after: "92a65d503dad812481c75ea92cb66b79139229b933edf828c2b205e0420730ff"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "673edd94bbf0d3ca77fb7459be0e596cb3d23f81d296dc6b58976c4be4472e3f"
     decision: same-version
   - root: "event:user/message"
-    previous: "2026-11-24-session-auto-resume-source"
-    after: "fe8303c11e0576072babe8232cf691741ff1eaec4ae40973aa0f00c43963e4f5"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "94ea116318808ce6c32912deb65a57a09106f0119287f9997fcf66c4552d2cc7"
     decision: same-version
 ```
 
